@@ -1,0 +1,10 @@
+﻿node_modules/
+server/db.json
+server/.server.key
+server/backups/
+server/uploads/
+ios/App/build/
+ios/App/Pods/
+.DS_Store
+*.ipa
+*.zip

@@ -1,0 +1,15 @@
+{
+  "schema": "VNCHAT_INTEGRITY_V1",
+  "mode": "PRODUCTION",
+  "buildId": "vnchat-prod-mxa0f0ui-82c4e506",
+  "generatedAt": 1796450789899,
+  "bundleSha256": "82c4e50695a3321bdeb44b0328519f2b077fdc6c4c1e52223942424e26556999",
+  "fileCount": 4,
+  "files": {
+    "/assets/index-2YLa87_I.js": "83c7c7dbdb91ff2fb51ce1b9743dc41fd2afad517698f1708a4015598f2f1337",
+    "/assets/index-CU2RUxcU.css": "453618b048b89c5a3c3e7e5424af1b564afd44861da5431c91abb4212994271b",
+    "/index.html": "476f63f4fa95e83cf0107841082f0357ae789cb97a192880e5dd3d914dcc9c9a",
+    "/manifest.webmanifest": "c8b93d2f5406252ee1772bd42d4ab362101fbde10143791d7db9abc72a835233"
+  },
+  "manifestSig": "8MYLD_wSTvcnUoBgcW6EqJNYPJWX6t6KDm4kTXdDOB0"
+}
