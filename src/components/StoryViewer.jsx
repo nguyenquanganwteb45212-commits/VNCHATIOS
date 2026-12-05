@@ -21,7 +21,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { uploadMediaFileToServer } from '../utils/api';
+import { resolveApiUrl, uploadMediaFileToServer } from '../utils/api';
 import { formatTime } from '../utils/storage';
 import { AvatarMedia } from './AvatarMedia';
 
@@ -157,13 +157,13 @@ export function StoryViewer({
       {isImage && (
         <>
           <img
-            src={story.media.url}
+            src={resolveApiUrl(story.media.url)}
             alt=""
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
           />
           <img
-            src={story.media.url}
+            src={resolveApiUrl(story.media.url)}
             alt={story.text || `Tin của ${story.authorName}`}
             className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
           />
@@ -174,7 +174,7 @@ export function StoryViewer({
         <>
           {story.media.posterUrl && (
             <img
-              src={story.media.posterUrl}
+              src={resolveApiUrl(story.media.posterUrl)}
               alt=""
               aria-hidden="true"
               className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
@@ -183,8 +183,8 @@ export function StoryViewer({
           <video
             key={story.id}
             ref={videoRef}
-            src={story.media.url}
-            poster={story.media.posterUrl || undefined}
+            src={resolveApiUrl(story.media.url)}
+            poster={story.media.posterUrl ? resolveApiUrl(story.media.posterUrl) : undefined}
             playsInline
             webkit-playsinline="true"
             autoPlay

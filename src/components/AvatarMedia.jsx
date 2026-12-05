@@ -1,6 +1,7 @@
 // c:\Users\admin\OneDrive\Desktop\APPCHAT\src\components\AvatarMedia.jsx
 // JavaScript (JSX) / src/components/AvatarMedia.jsx / Browser / Circular (rounded-full) Image/GIF/Video Avatar & Universal Cover Renderer
 import React, { useEffect, useRef, useState } from 'react';
+import { resolveApiUrl } from '../utils/api';
 
 export function getVisibleAvatarMedia(entity) {
   const m = entity?.avatarMedia;
@@ -13,6 +14,8 @@ export function getVisibleAvatarMedia(entity) {
 }
 
 function LoopingSilentVideo({ url, posterUrl = null, className = '' }) {
+  const resolvedUrl = resolveApiUrl(url);
+  const resolvedPoster = posterUrl ? resolveApiUrl(posterUrl) : null;
   const videoRef = useRef(null);
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -21,7 +24,7 @@ function LoopingSilentVideo({ url, posterUrl = null, className = '' }) {
     setReady(false);
     setFailed(false);
     const el = videoRef.current;
-    if (!el || !url) return undefined;
+    if (!el || !resolvedUrl) return undefined;
 
     // React does not always serialize muted/playsinline DOM attributes before first paint on iOS/WebViews
     el.muted = true;
@@ -50,7 +53,7 @@ function LoopingSilentVideo({ url, posterUrl = null, className = '' }) {
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [url]);
+  }, [resolvedUrl]);
 
   const handleVideoFrameCheck = (e) => {
     const el = e.currentTarget;
@@ -79,19 +82,19 @@ function LoopingSilentVideo({ url, posterUrl = null, className = '' }) {
 
   return (
     <>
-      {posterUrl && (
+      {resolvedPoster && (
         <img
-          src={posterUrl}
+          src={resolvedPoster}
           alt=""
           className={`absolute inset-0 ${className}`}
         />
       )}
       {!failed && (
         <video
-          key={url}
+          key={resolvedUrl}
           ref={videoRef}
-          src={url}
-          poster={posterUrl || undefined}
+          src={resolvedUrl}
+          poster={resolvedPoster || undefined}
           autoPlay
           loop
           muted
@@ -129,7 +132,7 @@ export function AvatarMedia({ media, initials, color, className = '', icon = nul
           />
         ) : (
           <img
-            src={media.url}
+            src={resolveApiUrl(media.url)}
             alt={initials || 'Avatar'}
             className="h-full w-full rounded-full object-cover"
           />
@@ -162,7 +165,7 @@ export function CoverMediaBackdrop({ coverMedia }) {
         />
       ) : (
         <img
-          src={coverMedia.url}
+          src={resolveApiUrl(coverMedia.url)}
           alt="Ảnh bìa hồ sơ"
           className="h-full w-full object-cover"
         />

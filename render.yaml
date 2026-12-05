@@ -1,0 +1,32 @@
+# c:\Users\admin\OneDrive\Desktop\APPCHAT\render.yaml
+# YAML / Render.com Blueprint / 24/7 Online VNCHAT Production Server + Auto Gmail SMTP OTP
+services:
+  - type: web
+    name: vnchat-online-server
+    runtime: node
+    plan: starter
+    region: singapore
+    buildCommand: npm install && npm run build
+    startCommand: node server/index.js
+    healthCheckPath: /api/health
+    disk:
+      name: vnchat-data
+      mountPath: /var/data/vnchat
+      sizeGB: 5
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: VNCHAT_DB_PATH
+        value: /var/data/vnchat/db.json
+      - key: VNCHAT_BACKUP_DIR
+        value: /var/data/vnchat/backups
+      - key: VNCHAT_UPLOADS_DIR
+        value: /var/data/vnchat/uploads
+      - key: VNCHAT_SIGNING_KEY
+        generateValue: true
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_APP_PASSWORD
+        sync: false
+      - key: OWNER_ADMIN_EMAIL
+        sync: false

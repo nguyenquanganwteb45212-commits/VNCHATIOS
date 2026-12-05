@@ -257,6 +257,7 @@ const loginFailures = new Map();
 const captchaStore = new Map();
 const login2faStore = new Map();
 const regOtpStore = new Map();
+const resetPasswordStore = new Map();
 const integrityChallengeStore = new Map();
 const msgSpamWindow = new Map();
 const msgSpamMutedUntil = new Map();
@@ -2187,12 +2188,15 @@ function getCorsOrigin(req) {
     origin.startsWith('http://localhost:') ||
     origin.startsWith('http://127.0.0.1:') ||
     origin.startsWith('http://192.168.') ||
+    origin.startsWith('http://10.') ||
+    origin.startsWith('http://172.') ||
     origin.startsWith('capacitor://') ||
+    origin.startsWith('ionic://') ||
     origin.startsWith('https://')
   ) {
     return origin;
   }
-  return 'http://localhost:5173';
+  return origin || '*';
 }
 
 function applySecurityHeaders(req, res) {
@@ -2694,8 +2698,11 @@ async function handleRequest(req, res) {
       pathname === '/api/health' ||
       pathname === '/api/events' ||
       pathname === '/api/crypto/handshake' ||
+      pathname === '/api/auth/check-account' ||
       pathname === '/api/auth/login-init' ||
       pathname === '/api/auth/login-verify-2fa' ||
+      pathname === '/api/auth/forgot-password-init' ||
+      pathname === '/api/auth/forgot-password-verify' ||
       Boolean(reqAuth?.isSuperAdmin);
 
     if (!isAllowedDuringLockdown) {
@@ -3251,6 +3258,278 @@ async function handleRequest(req, res) {
         session,
         isNewDevice: !alreadyTrusted,
         securityAlert,
+      });
+      return;
+    }
+
+    // 8b. Live Login Identifier Pre-Check (Auto-check valid phone/email & account existence without exposing secrets)
+    if (req.method === 'POST' && pathname === '/api/auth/check-account') {
+      const { identifier } = await readJsonBody(req);
+      const rawId = String(identifier || '').trim();
+      const isEmailInput = rawId.includes('@');
+      const validFormat = Boolean(rawId && (isEmailInput ? isValidEmail(rawId) : isValidPhone(rawId)));
+      if (!validFormat) {
+        sendJson(req, res, 200, {
+          ok: true,
+          validFormat: false,
+          exists: false,
+          reason: isEmailInput
+            ? 'Định dạng Email chưa hợp lệ (vd: tenban@gmail.com)'
+            : 'Số điện thoại cần đúng 9–11 chữ số',
+        });
+        return;
+      }
+      const matchEntry = findAccountByIdentifier(rawId);
+      if (!matchEntry) {
+        const normCheck = isEmailInput ? normalizeEmail(rawId) : normalizePhone(rawId);
+        const pendingReg = Array.from(regOtpStore.values()).some(
+          (item) => Date.now() <= item.expiresAt && (item.email === normCheck || item.phone === normCheck)
+        );
+        sendJson(req, res, 200, {
+          ok: true,
+          validFormat: true,
+          exists: false,
+          pendingRegistration: pendingReg,
+          reason: pendingReg
+            ? 'Tài khoản đang chờ nhập mã OTP đăng ký trong Email!'
+            : 'Số điện thoại hoặc Email này chưa được đăng ký trên hệ thống.',
+        });
+        return;
+      }
+      const [accountId, cred] = matchEntry;
+      const flags = db.userFlags?.[accountId] || { banned: false, permanentBan: false };
+      const smtp = getSmtpSecrets();
+      const targetEmail =
+        accountId === 'ADMIN'
+          ? smtp.ownerAdminEmail || smtp.senderEmail || cred.email
+          : cred.email;
+      sendJson(req, res, 200, {
+        ok: true,
+        validFormat: true,
+        exists: true,
+        banned: Boolean(flags.banned && !isProtectedSuperAdminId(accountId)),
+        permanentBan: Boolean(flags.permanentBan && !isProtectedSuperAdminId(accountId)),
+        maskedEmail: isValidEmail(targetEmail) ? maskEmail(targetEmail) : null,
+      });
+      return;
+    }
+
+    // 8c. Forgot Password Step 1 (Send Real Auto Gmail SMTP 6-Digit Recovery OTP)
+    if (req.method === 'POST' && pathname === '/api/auth/forgot-password-init') {
+      const { identifier } = await readJsonBody(req);
+      const rawId = String(identifier || '').trim();
+      if (!rawId || (!rawId.includes('@') && !isValidPhone(rawId)) || (rawId.includes('@') && !isValidEmail(rawId))) {
+        sendJson(req, res, 400, { ok: false, error: 'Vui lòng nhập Số điện thoại hoặc Email đã đăng ký!' });
+        return;
+      }
+      const normForLock = rawId.includes('@') ? normalizeEmail(rawId) : normalizePhone(rawId);
+      const resetLockKey = `reset:${ip}:${normForLock}`;
+      if (isBruteLocked(resetLockKey)) {
+        sendJson(req, res, 429, {
+          ok: false,
+          error: 'Bạn yêu cầu khôi phục mật khẩu quá nhiều lần! Vui lòng đợi 5 phút rồi thử lại.',
+        });
+        return;
+      }
+
+      const matchEntry = findAccountByIdentifier(rawId);
+      if (!matchEntry) {
+        recordLoginFailure(resetLockKey);
+        sendJson(req, res, 404, {
+          ok: false,
+          accountNotFound: true,
+          error: 'Không tìm thấy tài khoản nào khớp với Số điện thoại hoặc Email này!',
+        });
+        return;
+      }
+
+      const [accountId, cred] = matchEntry;
+      if (db.adminPolicy.emergencyLockdown && !isProtectedSuperAdminId(accountId)) {
+        sendJson(req, res, 503, {
+          ok: false,
+          emergencyLockdown: true,
+          error: '🚨 App đang bị Khóa khẩn cấp! Chỉ chủ sở hữu Super Admin được thao tác.',
+        });
+        return;
+      }
+
+      const flags = db.userFlags?.[accountId] || { banned: false, permanentBan: false };
+      if (flags.banned && !isProtectedSuperAdminId(accountId)) {
+        sendJson(req, res, 403, {
+          ok: false,
+          banned: true,
+          permanentBan: Boolean(flags.permanentBan),
+          error: flags.permanentBan
+            ? '🚨 Tài khoản đã bị KHÓA VĨNH VIỄN nên không thể khôi phục mật khẩu!'
+            : 'Tài khoản này đang bị khóa bởi Super Admin!',
+        });
+        return;
+      }
+
+      const smtp = getSmtpSecrets();
+      const targetEmail =
+        accountId === 'ADMIN'
+          ? smtp.ownerAdminEmail || smtp.senderEmail || cred.email
+          : cred.email;
+      const smtpPassCheck = normalizeAndValidateGmailAppPassword(smtp.senderAppPassword);
+      const smtpReady = Boolean(smtp.senderEmail && smtpPassCheck.ok && isValidEmail(targetEmail));
+
+      if (!smtpReady && !isProtectedSuperAdminId(accountId)) {
+        sendJson(req, res, 503, {
+          ok: false,
+          smtpRequired: true,
+          error:
+            smtp.senderAppPassword && !smtpPassCheck.ok
+              ? smtpPassCheck.error
+              : 'Hệ thống chưa cấu hình Email gửi mã OTP khôi phục! Super Admin vui lòng gắn Gmail & App Password 16 chữ cái.',
+        });
+        return;
+      }
+
+      const otpCode = String(crypto.randomInt(100000, 999999));
+      let deliveryMode = 'smtp';
+      if (smtpReady) {
+        try {
+          await sendViaGmailSmtp({
+            user: smtp.senderEmail,
+            pass: smtp.senderAppPassword,
+            to: targetEmail,
+            subject: `[VNCHAT] Mã OTP khôi phục mật khẩu: ${otpCode}`,
+            text: `Xin chào,\n\nBạn vừa yêu cầu khôi phục mật khẩu tài khoản VNCHAT.\nMã OTP xác nhận đặt lại mật khẩu của bạn là:\n\n${otpCode}\n\nMã có hiệu lực trong 5 phút. Nếu không phải bạn yêu cầu, hãy bỏ qua Email này.\nIP yêu cầu: ${ip}\n— VNCHAT Security`,
+          });
+        } catch (err) {
+          addAudit(accountId, 'PASSWORD_RESET_SMTP_FAILED', `Lỗi gửi OTP khôi phục tới ${maskEmail(targetEmail)}: ${err.message}`);
+          sendJson(req, res, 502, {
+            ok: false,
+            error: `Không thể gửi mã OTP khôi phục qua Email (${err.message}).`,
+          });
+          return;
+        }
+      } else {
+        deliveryMode = 'owner_console_bootstrap';
+        console.log(
+          `\n============================================================\n[VNCHAT PASSWORD RECOVERY] Owner Admin (${cred.phone}) Reset OTP: ${otpCode}\n============================================================\n`
+        );
+      }
+
+      const cid = `rst-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+      resetPasswordStore.set(cid, {
+        accountId,
+        phone: cred.phone,
+        email: targetEmail,
+        otpHash: hashPassword(otpCode),
+        expiresAt: Date.now() + 5 * 60_000,
+        attempts: 0,
+      });
+
+      const resetChallengeToken = issueToken({
+        purpose: 'forgot_password',
+        cid,
+        uid: accountId,
+        exp: Date.now() + 5 * 60_000,
+      });
+
+      db.mailbox = [
+        {
+          id: `otprst-${Date.now()}`,
+          from: deliveryMode === 'smtp' ? smtp.senderEmail : 'Owner Server Console',
+          to: maskEmail(targetEmail),
+          code: '******',
+          mode: deliveryMode,
+          sentAt: Date.now(),
+        },
+        ...(db.mailbox || []),
+      ].slice(0, 50);
+
+      addAudit(
+        accountId,
+        'PASSWORD_RESET_OTP_SENT',
+        deliveryMode === 'smtp'
+          ? `Đã gửi mã OTP khôi phục mật khẩu qua Gmail SMTP tới ${maskEmail(targetEmail)}`
+          : 'Cấp mã OTP khôi phục mật khẩu Super Admin qua Server Console'
+      );
+
+      sendJson(req, res, 200, {
+        ok: true,
+        resetChallengeToken,
+        maskedTarget: deliveryMode === 'smtp' ? maskEmail(targetEmail) : 'Server Console (Chủ sở hữu Admin)',
+        mode: deliveryMode,
+        expiresInSec: 300,
+        minPasswordLen: accountId === 'ADMIN' ? 12 : 8,
+      });
+      return;
+    }
+
+    // 8d. Forgot Password Step 2 (Verify 6-Digit Email OTP + Set New Strong Password + Revoke Old Sessions)
+    if (req.method === 'POST' && pathname === '/api/auth/forgot-password-verify') {
+      const { resetChallengeToken, code, newPassword } = await readJsonBody(req);
+      const decoded = verifyToken(resetChallengeToken);
+      if (!decoded || decoded.purpose !== 'forgot_password' || !decoded.cid) {
+        sendJson(req, res, 401, { ok: false, error: 'Phiên khôi phục mật khẩu không hợp lệ hoặc đã hết hạn!' });
+        return;
+      }
+
+      const entry = resetPasswordStore.get(decoded.cid);
+      if (!entry || Date.now() > entry.expiresAt) {
+        resetPasswordStore.delete(decoded.cid);
+        sendJson(req, res, 400, { ok: false, error: 'Mã OTP khôi phục đã hết hạn! Vui lòng yêu cầu mã mới.' });
+        return;
+      }
+
+      entry.attempts += 1;
+      if (entry.attempts > 5) {
+        resetPasswordStore.delete(decoded.cid);
+        addAudit(entry.accountId, 'PASSWORD_RESET_OTP_LOCKED', 'Hủy phiên khôi phục mật khẩu do nhập sai OTP quá 5 lần');
+        sendJson(req, res, 429, { ok: false, error: 'Nhập sai mã OTP quá 5 lần! Phiên khôi phục đã bị hủy.' });
+        return;
+      }
+
+      if (!verifyPassword(String(code || '').trim(), entry.otpHash)) {
+        sendJson(req, res, 401, {
+          ok: false,
+          error: `Mã OTP khôi phục không đúng! (Còn ${Math.max(0, 5 - entry.attempts)} lần thử)`,
+        });
+        return;
+      }
+
+      const minLen = entry.accountId === 'ADMIN' ? 12 : 8;
+      const passCheck = validateStrongPassword(newPassword, entry.phone, minLen);
+      if (!passCheck.ok) {
+        // Do not burn the valid OTP if only new password strength needs fixing
+        entry.attempts = Math.max(0, entry.attempts - 1);
+        sendJson(req, res, 400, { ok: false, weakPassword: true, error: passCheck.error });
+        return;
+      }
+
+      resetPasswordStore.delete(decoded.cid);
+      const cred = db.credentials?.[entry.accountId];
+      if (!cred) {
+        sendJson(req, res, 404, { ok: false, error: 'Tài khoản không còn tồn tại!' });
+        return;
+      }
+
+      cred.passwordHash = hashPassword(String(newPassword));
+      cred.pwVer = (cred.pwVer || 1) + 1;
+
+      // Clear any login brute-force locks for this account and revoke all old sessions across devices
+      clearLoginFailures(`${ip}:${normalizePhone(entry.phone)}`);
+      clearLoginFailures(`${ip}:${normalizeEmail(entry.email)}`);
+      db.sessions = (db.sessions || []).filter((s) => s.accountId !== entry.accountId);
+
+      addAudit(
+        entry.accountId,
+        'PASSWORD_RECOVERED_EMAIL_OTP',
+        'Khôi phục mật khẩu mới thành công qua OTP Email & thu hồi toàn bộ phiên đăng nhập cũ'
+      );
+      broadcast('session_revoked', {
+        accountId: entry.accountId,
+        reason: 'password_recovered',
+      });
+      broadcast('state_sync', { clientId: null, updatedAt: Date.now() });
+
+      sendJson(req, res, 200, {
+        ok: true,
+        accountId: entry.accountId,
       });
       return;
     }

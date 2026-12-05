@@ -1,4 +1,4 @@
-# .github/workflows/build-unsigned-ipa.yml
+# c:\Users\admin\OneDrive\Desktop\APPCHAT\.github\workflows\build-unsigned-ipa.yml
 # YAML / GitHub Actions / macOS-15 Xcode -> Unsigned ARM64 VNCHAT.ipa (No Apple Developer Certificate Required)
 name: Build Unsigned VNCHAT.ipa (No Apple Cert)
 
@@ -27,22 +27,9 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Configure Optional Server URL
-        if: ${{ inputs.server_url != '' }}
-        env:
-          TARGET_SERVER_URL: ${{ inputs.server_url }}
-        run: |
-          node -e "
-            const fs = require('node:fs');
-            const cfg = JSON.parse(fs.readFileSync('capacitor.config.json', 'utf8'));
-            cfg.server = {
-              url: process.env.TARGET_SERVER_URL.trim().replace(/\/+$/, ''),
-              cleartext: process.env.TARGET_SERVER_URL.startsWith('http://')
-            };
-            fs.writeFileSync('capacitor.config.json', JSON.stringify(cfg, null, 2) + '\n');
-          "
-
       - name: Build production web bundle & SHA-256 integrity manifest
+        env:
+          VITE_API_BASE: ${{ inputs.server_url }}
         run: npm run build
 
       - name: Sync Capacitor iOS project

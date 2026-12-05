@@ -10,6 +10,52 @@ import {
 export const CLIENT_ID = `cli-${Math.random().toString(36).slice(2, 8)}`;
 const TOKEN_MAP_KEY = 'vnchat_prod_tokens_v9';
 const DEVICE_ID_KEY = 'vnchat_device_id_v9';
+const API_BASE_STORAGE_KEY = 'vnchat_online_server_url';
+const BUILD_TIME_API_BASE = String(import.meta.env?.VITE_API_BASE || '').trim().replace(/\/+$/, '');
+
+export function isNativeCapacitorApp() {
+  if (typeof window === 'undefined') return false;
+  const proto = String(window.location?.protocol || '').toLowerCase();
+  return proto === 'capacitor:' || proto === 'ionic:' || Boolean(window.Capacitor?.isNativePlatform?.());
+}
+
+export function normalizeServerUrl(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  return `https://${s}`;
+}
+
+export function getApiBaseUrl() {
+  try {
+    const saved = window.localStorage.getItem(API_BASE_STORAGE_KEY);
+    if (saved && saved.trim()) return normalizeServerUrl(saved);
+  } catch {
+    // ignore
+  }
+  return BUILD_TIME_API_BASE;
+}
+
+export function setApiBaseUrl(url) {
+  const clean = normalizeServerUrl(url);
+  try {
+    if (!clean) window.localStorage.removeItem(API_BASE_STORAGE_KEY);
+    else window.localStorage.setItem(API_BASE_STORAGE_KEY, clean);
+  } catch {
+    // ignore
+  }
+  resetWireCryptoChannel();
+  return clean;
+}
+
+export function resolveApiUrl(pathOrUrl) {
+  const str = String(pathOrUrl || '');
+  if (!str) return str;
+  if (/^(https?:|data:|blob:|capacitor:)/i.test(str)) return str;
+  const base = getApiBaseUrl();
+  if (!base) return str;
+  return `${base}${str.startsWith('/') ? '' : '/'}${str}`;
+}
 
 export function getDeviceFingerprint() {
   let deviceId = '';
@@ -219,7 +265,7 @@ export function getAnyStoredSession() {
 
 async function requestJson(url, options = {}, _retriedChannel = false) {
   const token = options.token !== undefined ? options.token : getAccountToken();
-  const channel = await ensureWireCryptoChannel();
+  const channel = await ensureWireCryptoChannel(resolveApiUrl('/api/crypto/handshake'));
 
   const headers = {
     'Content-Type': 'application/json',
@@ -239,7 +285,16 @@ async function requestJson(url, options = {}, _retriedChannel = false) {
     }
   }
 
-  const res = await fetch(url, { ...options, body: bodyToSend, headers });
+  let res;
+  try {
+    res = await fetch(resolveApiUrl(url), { ...options, body: bodyToSend, headers });
+  } catch {
+    throw new Error(
+      isNativeCapacitorApp() && !getApiBaseUrl()
+        ? 'Chưa gắn địa chỉ Server Online! Bấm "Cấu hình Server Online" bên dưới để kết nối Internet.'
+        : 'Không thể kết nối tới máy chủ VNCHAT Online! Kiểm tra kết nối Internet hoặc link Server.'
+    );
+  }
 
   // Transparently refresh ephemeral ECDH P-384 channel if server restarted
   if ((res.status === 498 || res.headers.get('X-VNCHAT-Channel-Expired') === '1') && !_retriedChannel) {
@@ -303,6 +358,33 @@ export async function verifyIntegrityOnServer(payload) {
 // Anti-Bot SVG Captcha
 export async function fetchCaptchaFromServer() {
   return requestJson('/api/auth/captcha', { token: null });
+}
+
+// Live Identifier Auto-Check (Checks Phone/Email format & account existence on Server)
+export async function checkAccountOnServer(identifier) {
+  return requestJson('/api/auth/check-account', {
+    method: 'POST',
+    token: null,
+    body: JSON.stringify({ identifier }),
+  });
+}
+
+// Forgot Password Step 1: Request 6-digit Recovery OTP via Auto Gmail SMTP Email
+export async function requestPasswordResetOtpOnServer(identifier) {
+  return requestJson('/api/auth/forgot-password-init', {
+    method: 'POST',
+    token: null,
+    body: JSON.stringify({ identifier }),
+  });
+}
+
+// Forgot Password Step 2: Verify 6-digit OTP & Set New Strong Password
+export async function completePasswordResetOnServer({ resetChallengeToken, code, newPassword }) {
+  return requestJson('/api/auth/forgot-password-verify', {
+    method: 'POST',
+    token: null,
+    body: JSON.stringify({ resetChallengeToken, code, newPassword }),
+  });
 }
 
 // Production 2FA Login Step 1: Phone or Email + Strong Password -> Auto Email OTP via Admin Gmail SMTP
@@ -441,7 +523,7 @@ export function uploadMediaFileToServer(file, { targetField = 'coverMedia', onPr
   return new Promise((resolve, reject) => {
     const token = getAccountToken();
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/media/upload', true);
+    xhr.open('POST', resolveApiUrl('/api/media/upload'), true);
     if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     if (currentIntegrityToken) xhr.setRequestHeader('X-VNCHAT-Integrity', currentIntegrityToken);
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
@@ -585,7 +667,7 @@ export async function revokeAllServerSessions() {
 export function subscribeServerEvents(handlers) {
   let es;
   try {
-    es = new EventSource('/api/events');
+    es = new EventSource(resolveApiUrl('/api/events'));
     es.addEventListener('connected', () => handlers.onConnected?.());
     es.addEventListener('state_sync', (e) => {
       try {

@@ -173,7 +173,7 @@ export function getWireCryptoStatus() {
   };
 }
 
-export async function ensureWireCryptoChannel() {
+export async function ensureWireCryptoChannel(handshakeUrl = '/api/crypto/handshake') {
   if (typeof window === 'undefined' || !window.crypto?.subtle) return null;
   if (activeWireChannel && Date.now() < activeWireChannel.expiresAt - 60_000) {
     return activeWireChannel;
@@ -188,7 +188,7 @@ export async function ensureWireCryptoChannel() {
         ['deriveBits']
       );
       const clientPubJwk = await window.crypto.subtle.exportKey('jwk', kp.publicKey);
-      const res = await fetch('/api/crypto/handshake', {
+      const res = await fetch(handshakeUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clientPubJwk }),

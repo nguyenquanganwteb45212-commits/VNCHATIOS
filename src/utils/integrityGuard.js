@@ -3,6 +3,7 @@
 import {
   fetchIntegrityChallenge,
   getAccountToken,
+  isNativeCapacitorApp,
   setIntegrityToken,
   verifyIntegrityOnServer,
 } from './api';
@@ -123,7 +124,13 @@ export async function runAppIntegrityVerification() {
   if (!token) return { ok: true, skipped: true };
 
   const challenge = await fetchIntegrityChallenge();
-  const runtimeMode = isProductionBundleRuntime() ? 'production_bundle' : 'dev_preview';
+  // Signed native iOS/Android .ipa/.apk packages run from capacitor://localhost while connecting to an online server;
+  // verify runtime anti-tamper signals cleanly without false-flagging different cross-build web asset hashes!
+  const runtimeMode = isNativeCapacitorApp()
+    ? 'native_ios_ipa'
+    : isProductionBundleRuntime()
+    ? 'production_bundle'
+    : 'dev_preview';
   const tamperSignals = detectRuntimeTamperSignals();
   const fileHashes = {};
 
