@@ -1,10 +1,27 @@
-﻿node_modules/
+# Environment & Secrets (NEVER commit to GitHub!)
+.env
+.env.*
+!.env.example
+
+# Dependencies & Build Caches
+node_modules/
+.DS_Store
+Thumbs.db
+
+# Runtime Server Data & Private Keys
 server/db.json
 server/.server.key
 server/backups/
 server/uploads/
+
+# Native Build Outputs & Archives
 ios/App/build/
 ios/App/Pods/
-.DS_Store
+android/app/build/
+android/.gradle/
+VNCHATIOS-export/
+PUSH_VNCHATIOS_TO_GITHUB.bat
 *.ipa
+*.apk
+*.aab
 *.zip

@@ -1,5 +1,6 @@
 // c:\Users\admin\OneDrive\Desktop\APPCHAT\server\index.js
-// JavaScript / server/index.js / Node.js ESM / VNCHAT Production v9 Bank-Grade Core: Zero Demo + Auto Gmail SMTP 2FA + Auto App Store/CH Play/RevenueCat Server Sync & Webhooks + SHA-256 App File Anti-Tamper Permanent Ban + Production Static Host
+// JavaScript / server/index.js / Node.js ESM / VNCHAT Production v10 Bank-Grade Core: Ubuntu VPS + PostgreSQL (pg + dotenv) + Zero Offline/Demo + Auto Gmail SMTP 2FA + SHA-256 Anti-Tamper
+import 'dotenv/config';
 import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns';
@@ -11,6 +12,34 @@ import tls from 'node:tls';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import {
+  getPgStatus,
+  initPgStore,
+  isPgConfigured,
+  isPgReady,
+  pgClose,
+  pgConsumeOtp,
+  pgCreateOtp,
+  pgDecrementOtpAttempts,
+  pgDeleteOtp,
+  pgDeleteUser,
+  pgFindUserByEmailOrPhone,
+  pgFindUserByIdentifier,
+  pgGetOtp,
+  pgHasPendingRegOtp,
+  pgHealthPing,
+  pgIncrementOtpAttempts,
+  pgInsertAudit,
+  pgInsertMessage,
+  pgLoadSealedVault,
+  pgRevokeAccountSessions,
+  pgRevokeSession,
+  pgSaveSealedVault,
+  pgSyncAllFromMemoryDb,
+  pgSyncStories,
+  pgUpsertSession,
+  pgUpsertUser,
+} from './pgStore.js';
 
 try {
   dns.setDefaultResultOrder('ipv4first');
@@ -1821,10 +1850,205 @@ let db = loadDb();
 
 function persistDb() {
   try {
-    fs.writeFileSync(DB_PATH, sealDbToDiskFormat(db), 'utf8');
+    const sealed = sealDbToDiskFormat(db);
+    fs.writeFileSync(DB_PATH, sealed, 'utf8');
+    if (isPgReady()) {
+      void pgSaveSealedVault(sealed).catch((err) => {
+        console.error('[PostgreSQL Vault Sync Error]:', err.message);
+      });
+    }
   } catch (err) {
     console.error('[DB] Write error:', err.message);
   }
+}
+
+function isStrictPostgresMode() {
+  return Boolean(
+    isPgConfigured() ||
+      process.env.REQUIRE_POSTGRES === '1' ||
+      process.env.NODE_ENV === 'production'
+  );
+}
+
+function enforceOnlineDatabase(req, res) {
+  if (isStrictPostgresMode() && !isPgReady()) {
+    sendJson(req, res, 503, {
+      ok: false,
+      databaseOffline: true,
+      error:
+        'Máy chủ PostgreSQL chưa sẵn sàng! Mọi thao tác đăng ký, đăng nhập, OTP và nhắn tin yêu cầu kết nối PostgreSQL trực tuyến (đã tắt hoàn toàn chế độ offline).',
+    });
+    return false;
+  }
+  return true;
+}
+
+async function syncUserRecordToPg(accountId) {
+  if (!isPgReady() || !accountId) return false;
+  const cred = db.credentials?.[accountId];
+  if (!cred) return false;
+  const flags = db.userFlags?.[accountId] || {};
+  const acc = db.appState?.accounts?.[accountId] || {};
+  const wallet = db.wallets?.[accountId] || {};
+  await pgUpsertUser({
+    id: accountId,
+    phone: cred.phone || acc.phone || null,
+    email: cred.email || acc.email || null,
+    name: acc.name || accountId,
+    username: acc.username || '',
+    passwordHash: cred.passwordHash || '',
+    pwVer: cred.pwVer || 1,
+    role: flags.role || cred.role || 'Member',
+    verified: Boolean(flags.verified),
+    banned: Boolean(flags.banned),
+    permanentBan: Boolean(flags.permanentBan),
+    bannedReason: flags.bannedReason || '',
+    premium: Boolean(flags.premium),
+    balanceVnd: Number(wallet.balanceVnd || 0),
+    avatarMedia: acc.avatarMedia || null,
+    coverMedia: acc.coverMedia || null,
+    profile: {
+      bio: acc.bio || '',
+      initials: acc.initials || '',
+      color: acc.color || '',
+      badgeId: acc.badgeId || '',
+      emojiStatus: acc.emojiStatus || '',
+    },
+    createdAt: acc.createdAt || Date.now(),
+  });
+  return true;
+}
+
+async function bootstrapPostgresStorage() {
+  const res = await initPgStore();
+  if (!res.enabled || !res.ready) return res;
+  try {
+    const sealedFromPg = await pgLoadSealedVault();
+    if (sealedFromPg) {
+      const { data: restored } = unsealDbFromDiskText(sealedFromPg);
+      if (restored && restored.schemaVersion === 9 && restored.credentials?.ADMIN) {
+        db = restored;
+      }
+    }
+    await pgSyncAllFromMemoryDb(db);
+    await pgSaveSealedVault(sealDbToDiskFormat(db));
+  } catch (err) {
+    console.error('[PostgreSQL Bootstrap Sync]:', err.message);
+  }
+  return res;
+}
+
+function getMemoryOtpMap(purpose) {
+  if (purpose === 'login_2fa') return login2faStore;
+  if (purpose === 'register_otp') return regOtpStore;
+  return resetPasswordStore;
+}
+
+async function storeOtpRecord(purpose, id, record) {
+  if (isPgReady()) {
+    await pgCreateOtp({
+      id,
+      purpose,
+      accountId: record.accountId || null,
+      identifier: record.email || record.phone || record.accountId || id,
+      email: record.email || '',
+      phone: record.phone || '',
+      otpHash: record.otpHash,
+      payload: record,
+      expiresAt: record.expiresAt,
+    });
+    return;
+  }
+  getMemoryOtpMap(purpose).set(id, record);
+}
+
+async function loadOtpRecord(purpose, id) {
+  if (isPgReady()) {
+    const row = await pgGetOtp(id, purpose);
+    if (!row) return null;
+    return {
+      ...row.payload,
+      accountId: row.accountId || row.payload?.accountId || null,
+      email: row.email || row.payload?.email || '',
+      phone: row.phone || row.payload?.phone || '',
+      otpHash: row.otpHash,
+      attempts: row.attempts,
+      expiresAt: row.expiresAt,
+    };
+  }
+  return getMemoryOtpMap(purpose).get(id) || null;
+}
+
+async function bumpOtpAttempts(purpose, id) {
+  if (isPgReady()) return pgIncrementOtpAttempts(id);
+  const map = getMemoryOtpMap(purpose);
+  const item = map.get(id);
+  if (!item) return 99;
+  item.attempts = Number(item.attempts || 0) + 1;
+  return item.attempts;
+}
+
+async function rollbackOtpAttempt(purpose, id) {
+  if (isPgReady()) return pgDecrementOtpAttempts(id);
+  const map = getMemoryOtpMap(purpose);
+  const item = map.get(id);
+  if (!item) return 0;
+  item.attempts = Math.max(0, Number(item.attempts || 0) - 1);
+  return item.attempts;
+}
+
+async function consumeOtpRecord(purpose, id) {
+  if (isPgReady()) {
+    await pgConsumeOtp(id);
+    return;
+  }
+  getMemoryOtpMap(purpose).delete(id);
+}
+
+async function deleteOtpRecord(purpose, id) {
+  if (isPgReady()) {
+    await pgDeleteOtp(id);
+    return;
+  }
+  getMemoryOtpMap(purpose).delete(id);
+}
+
+async function hasPendingRegistrationOtp(normIdent) {
+  if (isPgReady()) return pgHasPendingRegOtp(normIdent);
+  return Array.from(regOtpStore.values()).some(
+    (item) => Date.now() <= item.expiresAt && (item.email === normIdent || item.phone === normIdent)
+  );
+}
+
+async function findAccountAuthoritative(rawIdentifier) {
+  if (isPgReady()) {
+    const row = await pgFindUserByIdentifier(rawIdentifier, { normalizeEmail, normalizePhone });
+    if (!row) return null;
+    const uid = row.id;
+    const cred = {
+      ...(db.credentials?.[uid] || {}),
+      phone: row.phone || db.credentials?.[uid]?.phone || '',
+      email: row.email || db.credentials?.[uid]?.email || '',
+      passwordHash: row.password_hash,
+      pwVer: Number(row.pw_ver || 1),
+      role: row.role || 'Member',
+      twoFactorRequired: true,
+    };
+    db.credentials[uid] = cred;
+    db.userFlags[uid] = {
+      ...(db.userFlags?.[uid] || {}),
+      role: row.role || 'Member',
+      verified: Boolean(row.verified),
+      banned: Boolean(row.banned),
+      permanentBan: Boolean(row.permanent_ban),
+      bannedReason: row.banned_reason || '',
+      premium: Boolean(row.premium),
+    };
+    if (cred.phone) db.phoneRegistry[normalizePhone(cred.phone)] = uid;
+    if (cred.email) db.emailRegistry[normalizeEmail(cred.email)] = uid;
+    return [uid, cred];
+  }
+  return findAccountByIdentifier(rawIdentifier);
 }
 
 if (listEncryptedBackups().length === 0) {
@@ -2122,6 +2346,9 @@ function addAudit(actor, action, detail) {
   };
   db.auditLogs = [entry, ...(db.auditLogs || [])].slice(0, 160);
   persistDb();
+  if (isPgReady()) {
+    void pgInsertAudit(entry).catch(() => {});
+  }
   broadcast('audit', entry);
 }
 
@@ -2183,33 +2410,35 @@ function pushNewDeviceAlert(accountId, session, deviceId) {
 }
 
 function getCorsOrigin(req) {
-  const origin = req.headers.origin || '';
+  const origin = String(req.headers.origin || '').trim();
+  if (!origin || origin === 'null') return '*';
   if (
-    origin.startsWith('http://localhost:') ||
-    origin.startsWith('http://127.0.0.1:') ||
-    origin.startsWith('http://192.168.') ||
-    origin.startsWith('http://10.') ||
-    origin.startsWith('http://172.') ||
+    origin.startsWith('https://') ||
+    origin.startsWith('http://') ||
     origin.startsWith('capacitor://') ||
-    origin.startsWith('ionic://') ||
-    origin.startsWith('https://')
+    origin.startsWith('ionic://')
   ) {
     return origin;
   }
-  return origin || '*';
+  return '*';
 }
 
 function applySecurityHeaders(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', getCorsOrigin(req));
+  const allowOrigin = getCorsOrigin(req);
+  res.setHeader('Access-Control-Allow-Origin', allowOrigin);
+  res.setHeader('Vary', 'Origin');
+  if (allowOrigin !== '*') {
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-VNCHAT-Integrity, X-VNCHAT-Channel, X-File-Name, X-Media-Target'
+    'Content-Type, Authorization, X-VNCHAT-Integrity, X-VNCHAT-Channel, X-File-Name, X-Media-Target, X-Requested-With'
   );
   res.setHeader(
     'Access-Control-Expose-Headers',
     'X-VNCHAT-Encrypted, X-VNCHAT-Channel-Expired, Content-Range, Content-Length, Accept-Ranges'
   );
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -2343,6 +2572,9 @@ function createAuthenticatedSession(accountId, device, ip, deviceId = null, loca
   );
   db.sessions = [sessionRecord, ...others].slice(0, 200);
   persistDb();
+  if (isPgReady()) {
+    void pgUpsertSession(sessionRecord).catch(() => {});
+  }
   return { token, session: sessionRecord };
 }
 
@@ -2726,11 +2958,22 @@ async function handleRequest(req, res) {
       const smtp = getSmtpSecrets();
       const billing = getBillingSecrets();
       const diskIntegrity = verifyDistFilesOnDisk();
+      const pgStatus = getPgStatus();
+      const pgPingOk = pgStatus.configured ? await pgHealthPing() : false;
       sendJson(req, res, 200, {
         status: db.adminPolicy.emergencyLockdown ? 'EMERGENCY_LOCKDOWN' : 'ONLINE',
         mode: 'PRODUCTION_OFFICIAL_V9',
         demoDisabled: true,
+        offlineAuthDisabled: true,
         securityMode: 'ZERO_TRUST_PRODUCTION_V9',
+        database: {
+          engine: isPgReady() ? 'PostgreSQL' : isStrictPostgresMode() ? 'PostgreSQL (Disconnected)' : 'Sealed AES-256-GCM Local',
+          configured: pgStatus.configured,
+          connected: isPgReady(),
+          pingOk: pgPingOk,
+          mode: pgStatus.mode,
+          lastError: pgStatus.lastError,
+        },
         encryption: {
           level: 'MAXIMUM_MILITARY_GRADE',
           dbAtRest: 'AES-256-GCM + HKDF-SHA-512',
@@ -2989,6 +3232,7 @@ async function handleRequest(req, res) {
 
     // 7. Production 2FA Login Step 1 (Phone or Email + Strong Password -> Real Auto Gmail SMTP OTP)
     if (req.method === 'POST' && pathname === '/api/auth/login-init') {
+      if (!enforceOnlineDatabase(req, res)) return;
       const { identifier, phone, password, deviceId, deviceName, location } = await readJsonBody(req);
       const rawId = String(identifier || phone || '').trim();
       if (!rawId || (!rawId.includes('@') && !isValidPhone(rawId)) || (rawId.includes('@') && !isValidEmail(rawId))) {
@@ -2997,7 +3241,7 @@ async function handleRequest(req, res) {
       }
 
       const normForLock = rawId.includes('@') ? normalizeEmail(rawId) : normalizePhone(rawId);
-      const lockMatch = findAccountByIdentifier(rawId);
+      const lockMatch = await findAccountAuthoritative(rawId);
       const isLockBypassSuperAdmin =
         SUPER_ADMIN_PHONES.has(normForLock) ||
         Boolean(lockMatch && isProtectedSuperAdminId(lockMatch[0]));
@@ -3020,14 +3264,10 @@ async function handleRequest(req, res) {
         return;
       }
 
-      const matchEntry = findAccountByIdentifier(rawId);
+      const matchEntry = lockMatch;
       if (!matchEntry) {
         // Check if user requested signup OTP but hasn't finished Step 2 verification yet
-        const hasPendingReg = Array.from(regOtpStore.values()).some(
-          (item) =>
-            Date.now() <= item.expiresAt &&
-            (item.email === normForLock || item.phone === normForLock)
-        );
+        const hasPendingReg = await hasPendingRegistrationOtp(normForLock);
         if (hasPendingReg) {
           sendJson(req, res, 401, {
             ok: false,
@@ -3132,7 +3372,7 @@ async function handleRequest(req, res) {
         );
       }
 
-      login2faStore.set(cid, {
+      await storeOtpRecord('login_2fa', cid, {
         accountId,
         phone: cred.phone,
         email: targetEmail,
@@ -3182,8 +3422,9 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 8. Production 2FA Login Step 2 (Verify Email OTP -> Issue Session)
+    // 8. Production 2FA Login Step 2 (Verify Email OTP directly on PostgreSQL -> Issue Session)
     if (req.method === 'POST' && pathname === '/api/auth/login-verify-2fa') {
+      if (!enforceOnlineDatabase(req, res)) return;
       const { challengeToken, code } = await readJsonBody(req);
       const decoded = verifyToken(challengeToken);
       if (!decoded || decoded.purpose !== 'login_2fa' || !decoded.cid) {
@@ -3191,9 +3432,9 @@ async function handleRequest(req, res) {
         return;
       }
 
-      const challenge = login2faStore.get(decoded.cid);
+      const challenge = await loadOtpRecord('login_2fa', decoded.cid);
       if (!challenge || Date.now() > challenge.expiresAt) {
-        login2faStore.delete(decoded.cid);
+        await deleteOtpRecord('login_2fa', decoded.cid);
         sendJson(req, res, 400, { ok: false, error: 'Mã OTP 2FA đã hết hạn! Vui lòng đăng nhập lại.' });
         return;
       }
@@ -3203,9 +3444,9 @@ async function handleRequest(req, res) {
         return;
       }
 
-      challenge.attempts += 1;
-      if (challenge.attempts > 5) {
-        login2faStore.delete(decoded.cid);
+      const nextAttempts = await bumpOtpAttempts('login_2fa', decoded.cid);
+      if (nextAttempts > 5) {
+        await deleteOtpRecord('login_2fa', decoded.cid);
         addAudit(challenge.accountId, '2FA_OTP_LOCKED', 'Hủy phiên 2FA do nhập sai OTP quá 5 lần');
         sendJson(req, res, 429, { ok: false, error: 'Nhập sai mã OTP quá 5 lần! Phiên đã bị hủy.' });
         return;
@@ -3214,12 +3455,12 @@ async function handleRequest(req, res) {
       if (!verifyPassword(String(code || '').trim(), challenge.otpHash)) {
         sendJson(req, res, 401, {
           ok: false,
-          error: `Mã OTP không đúng! (Còn ${Math.max(0, 5 - challenge.attempts)} lần thử)`,
+          error: `Mã OTP không đúng! (Còn ${Math.max(0, 5 - nextAttempts)} lần thử)`,
         });
         return;
       }
 
-      login2faStore.delete(decoded.cid);
+      await consumeOtpRecord('login_2fa', decoded.cid);
       if (isDeviceBlocked(challenge.accountId, challenge.deviceId)) {
         sendJson(req, res, 403, { ok: false, deviceBlocked: true, error: 'Thiết bị này đã bị Khóa!' });
         return;
@@ -3262,8 +3503,9 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 8b. Live Login Identifier Pre-Check (Auto-check valid phone/email & account existence without exposing secrets)
+    // 8b. Live Login Identifier Pre-Check (Queries PostgreSQL users & otp_codes directly)
     if (req.method === 'POST' && pathname === '/api/auth/check-account') {
+      if (!enforceOnlineDatabase(req, res)) return;
       const { identifier } = await readJsonBody(req);
       const rawId = String(identifier || '').trim();
       const isEmailInput = rawId.includes('@');
@@ -3279,12 +3521,10 @@ async function handleRequest(req, res) {
         });
         return;
       }
-      const matchEntry = findAccountByIdentifier(rawId);
+      const matchEntry = await findAccountAuthoritative(rawId);
       if (!matchEntry) {
         const normCheck = isEmailInput ? normalizeEmail(rawId) : normalizePhone(rawId);
-        const pendingReg = Array.from(regOtpStore.values()).some(
-          (item) => Date.now() <= item.expiresAt && (item.email === normCheck || item.phone === normCheck)
-        );
+        const pendingReg = await hasPendingRegistrationOtp(normCheck);
         sendJson(req, res, 200, {
           ok: true,
           validFormat: true,
@@ -3314,8 +3554,9 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 8c. Forgot Password Step 1 (Send Real Auto Gmail SMTP 6-Digit Recovery OTP)
+    // 8c. Forgot Password Step 1 (Send Real Auto Gmail SMTP 6-Digit Recovery OTP & store directly in PostgreSQL)
     if (req.method === 'POST' && pathname === '/api/auth/forgot-password-init') {
+      if (!enforceOnlineDatabase(req, res)) return;
       const { identifier } = await readJsonBody(req);
       const rawId = String(identifier || '').trim();
       if (!rawId || (!rawId.includes('@') && !isValidPhone(rawId)) || (rawId.includes('@') && !isValidEmail(rawId))) {
@@ -3332,7 +3573,7 @@ async function handleRequest(req, res) {
         return;
       }
 
-      const matchEntry = findAccountByIdentifier(rawId);
+      const matchEntry = await findAccountAuthoritative(rawId);
       if (!matchEntry) {
         recordLoginFailure(resetLockKey);
         sendJson(req, res, 404, {
@@ -3413,7 +3654,7 @@ async function handleRequest(req, res) {
       }
 
       const cid = `rst-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-      resetPasswordStore.set(cid, {
+      await storeOtpRecord('forgot_password', cid, {
         accountId,
         phone: cred.phone,
         email: targetEmail,
@@ -3460,8 +3701,9 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 8d. Forgot Password Step 2 (Verify 6-Digit Email OTP + Set New Strong Password + Revoke Old Sessions)
+    // 8d. Forgot Password Step 2 (Verify 6-Digit Email OTP directly on PostgreSQL + Set New Strong Password)
     if (req.method === 'POST' && pathname === '/api/auth/forgot-password-verify') {
+      if (!enforceOnlineDatabase(req, res)) return;
       const { resetChallengeToken, code, newPassword } = await readJsonBody(req);
       const decoded = verifyToken(resetChallengeToken);
       if (!decoded || decoded.purpose !== 'forgot_password' || !decoded.cid) {
@@ -3469,16 +3711,16 @@ async function handleRequest(req, res) {
         return;
       }
 
-      const entry = resetPasswordStore.get(decoded.cid);
+      const entry = await loadOtpRecord('forgot_password', decoded.cid);
       if (!entry || Date.now() > entry.expiresAt) {
-        resetPasswordStore.delete(decoded.cid);
+        await deleteOtpRecord('forgot_password', decoded.cid);
         sendJson(req, res, 400, { ok: false, error: 'Mã OTP khôi phục đã hết hạn! Vui lòng yêu cầu mã mới.' });
         return;
       }
 
-      entry.attempts += 1;
-      if (entry.attempts > 5) {
-        resetPasswordStore.delete(decoded.cid);
+      const nextAttempts = await bumpOtpAttempts('forgot_password', decoded.cid);
+      if (nextAttempts > 5) {
+        await deleteOtpRecord('forgot_password', decoded.cid);
         addAudit(entry.accountId, 'PASSWORD_RESET_OTP_LOCKED', 'Hủy phiên khôi phục mật khẩu do nhập sai OTP quá 5 lần');
         sendJson(req, res, 429, { ok: false, error: 'Nhập sai mã OTP quá 5 lần! Phiên khôi phục đã bị hủy.' });
         return;
@@ -3487,7 +3729,7 @@ async function handleRequest(req, res) {
       if (!verifyPassword(String(code || '').trim(), entry.otpHash)) {
         sendJson(req, res, 401, {
           ok: false,
-          error: `Mã OTP khôi phục không đúng! (Còn ${Math.max(0, 5 - entry.attempts)} lần thử)`,
+          error: `Mã OTP khôi phục không đúng! (Còn ${Math.max(0, 5 - nextAttempts)} lần thử)`,
         });
         return;
       }
@@ -3496,12 +3738,12 @@ async function handleRequest(req, res) {
       const passCheck = validateStrongPassword(newPassword, entry.phone, minLen);
       if (!passCheck.ok) {
         // Do not burn the valid OTP if only new password strength needs fixing
-        entry.attempts = Math.max(0, entry.attempts - 1);
+        await rollbackOtpAttempt('forgot_password', decoded.cid);
         sendJson(req, res, 400, { ok: false, weakPassword: true, error: passCheck.error });
         return;
       }
 
-      resetPasswordStore.delete(decoded.cid);
+      await consumeOtpRecord('forgot_password', decoded.cid);
       const cred = db.credentials?.[entry.accountId];
       if (!cred) {
         sendJson(req, res, 404, { ok: false, error: 'Tài khoản không còn tồn tại!' });
@@ -3515,6 +3757,10 @@ async function handleRequest(req, res) {
       clearLoginFailures(`${ip}:${normalizePhone(entry.phone)}`);
       clearLoginFailures(`${ip}:${normalizeEmail(entry.email)}`);
       db.sessions = (db.sessions || []).filter((s) => s.accountId !== entry.accountId);
+      if (isPgReady()) {
+        await syncUserRecordToPg(entry.accountId);
+        await pgRevokeAccountSessions(entry.accountId);
+      }
 
       addAudit(
         entry.accountId,
@@ -3534,8 +3780,9 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 9. Production Signup Step 1 (Captcha + Real Email + Unique Phone + Strong Password -> Real Gmail SMTP OTP)
+    // 9. Production Signup Step 1 (Captcha + Real Email + Unique Phone on PostgreSQL -> Real Gmail SMTP OTP)
     if (req.method === 'POST' && pathname === '/api/auth/register-request-otp') {
+      if (!enforceOnlineDatabase(req, res)) return;
       const { email, phone, password, captchaId, captchaAnswer } = await readJsonBody(req);
       if (!db.adminPolicy.allowSignup) {
         sendJson(req, res, 403, { ok: false, error: 'Super Admin đang tạm khóa đăng ký mới!' });
@@ -3556,6 +3803,22 @@ async function handleRequest(req, res) {
       if (!isValidPhone(normPhone)) {
         sendJson(req, res, 400, { ok: false, error: 'Số điện thoại không hợp lệ (cần 9–11 chữ số)!' });
         return;
+      }
+      if (isPgReady()) {
+        const dup = await pgFindUserByEmailOrPhone(cleanEmail, normPhone);
+        if (dup) {
+          if (dup.email && normalizeEmail(dup.email) === cleanEmail) {
+            sendJson(req, res, 409, { ok: false, error: 'Email này đã được đăng ký tài khoản VNCHAT!' });
+            return;
+          }
+          addAudit(normPhone, 'DUPLICATE_PHONE_BLOCKED', `Chặn tạo tài khoản trùng SĐT ${normPhone}`);
+          sendJson(req, res, 409, {
+            ok: false,
+            phoneExists: true,
+            error: 'Số điện thoại này đã có tài khoản! 1 SĐT chỉ tạo được duy nhất 1 tài khoản.',
+          });
+          return;
+        }
       }
       if (findAccountByEmail(cleanEmail)) {
         sendJson(req, res, 409, { ok: false, error: 'Email này đã được đăng ký tài khoản VNCHAT!' });
@@ -3606,7 +3869,7 @@ async function handleRequest(req, res) {
       }
 
       const cid = `reg-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-      regOtpStore.set(cid, {
+      await storeOtpRecord('register_otp', cid, {
         email: cleanEmail,
         phone: normPhone,
         passwordHash: hashPassword(password),
@@ -3646,40 +3909,42 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 10. Production Signup Step 2 (Verify Email OTP -> Create Official Account)
+    // 10. Production Signup Step 2 (Verify Email OTP directly on PostgreSQL -> Create Official Account)
     if (req.method === 'POST' && pathname === '/api/auth/register-complete') {
+      if (!enforceOnlineDatabase(req, res)) return;
       const { regChallengeToken, code, name, username, bio, color, deviceId, deviceName } = await readJsonBody(req);
       const decoded = verifyToken(regChallengeToken);
       if (!decoded || decoded.purpose !== 'register_otp' || !decoded.cid) {
         sendJson(req, res, 403, { ok: false, error: 'Chưa xác thực Captcha & OTP Email trên Server!' });
         return;
       }
-      const entry = regOtpStore.get(decoded.cid);
+      const entry = await loadOtpRecord('register_otp', decoded.cid);
       if (!entry || Date.now() > entry.expiresAt) {
-        regOtpStore.delete(decoded.cid);
+        await deleteOtpRecord('register_otp', decoded.cid);
         sendJson(req, res, 400, { ok: false, error: 'Mã OTP đăng ký đã hết hạn!' });
         return;
       }
-      entry.attempts += 1;
-      if (entry.attempts > 5) {
-        regOtpStore.delete(decoded.cid);
+      const nextAttempts = await bumpOtpAttempts('register_otp', decoded.cid);
+      if (nextAttempts > 5) {
+        await deleteOtpRecord('register_otp', decoded.cid);
         sendJson(req, res, 429, { ok: false, error: 'Nhập sai mã OTP quá 5 lần!' });
         return;
       }
       if (!verifyPassword(String(code || '').trim(), entry.otpHash)) {
-        addAudit(entry.email, 'SIGNUP_OTP_WRONG', `Nhập sai mã OTP đăng ký (lần ${entry.attempts}/5)`);
+        addAudit(entry.email, 'SIGNUP_OTP_WRONG', `Nhập sai mã OTP đăng ký (lần ${nextAttempts}/5)`);
         sendJson(req, res, 401, {
           ok: false,
-          error: `Mã OTP không đúng! (Còn ${Math.max(0, 5 - entry.attempts)} lần thử)`,
+          error: `Mã OTP không đúng! (Còn ${Math.max(0, 5 - nextAttempts)} lần thử)`,
         });
         return;
       }
-      if (findAccountByPhone(entry.phone) || findAccountByEmail(entry.email)) {
-        regOtpStore.delete(decoded.cid);
+      const dupPg = isPgReady() ? await pgFindUserByEmailOrPhone(entry.email, entry.phone) : null;
+      if (dupPg || findAccountByPhone(entry.phone) || findAccountByEmail(entry.email)) {
+        await deleteOtpRecord('register_otp', decoded.cid);
         sendJson(req, res, 409, { ok: false, error: 'Số điện thoại hoặc Email này đã tồn tại!' });
         return;
       }
-      regOtpStore.delete(decoded.cid);
+      await consumeOtpRecord('register_otp', decoded.cid);
 
       const newId = generateUniqueAccountId();
       const cleanName = String(name || 'Thành viên VNCHAT').trim().slice(0, 48);
@@ -3788,6 +4053,9 @@ async function handleRequest(req, res) {
         }
       }
       registerKnownDevice(newId, safeDeviceId, safeDeviceName, true);
+      if (isPgReady()) {
+        await syncUserRecordToPg(newId);
+      }
 
       const { token, session } = createAuthenticatedSession(newId, safeDeviceName, ip, safeDeviceId, 'Việt Nam', true);
       addAudit(cleanName, 'ACCOUNT_REGISTERED_EMAIL_2FA', `Đăng ký chính thức (${maskEmail(entry.email)} · ${maskPhone(entry.phone)})`);
@@ -3833,6 +4101,10 @@ async function handleRequest(req, res) {
       db.sessions = (db.sessions || []).filter(
         (s) => s.accountId !== reqAuth.accountId || s.id === reqAuth.sessionId
       );
+      if (isPgReady()) {
+        await syncUserRecordToPg(reqAuth.accountId);
+        await pgRevokeAccountSessions(reqAuth.accountId, reqAuth.sessionId);
+      }
       const flags = db.userFlags[reqAuth.accountId] || { role: 'Member' };
       const freshToken = issueToken({
         sid: reqAuth.sessionId,
@@ -3858,10 +4130,13 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 11b. Explicit Device Logout (Revokes ONLY this session on Server)
+    // 11b. Explicit Device Logout (Revokes ONLY this session on Server & PostgreSQL)
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
       if (reqAuth) {
         db.sessions = (db.sessions || []).filter((s) => s.id !== reqAuth.sessionId);
+        if (isPgReady()) {
+          await pgRevokeSession(reqAuth.sessionId);
+        }
         addAudit(reqAuth.accountId, 'SESSION_LOGOUT', `Đăng xuất khỏi thiết bị (${reqAuth.sessionRecord?.device || 'VNCHAT'})`);
       }
       sendJson(req, res, 200, { ok: true });
@@ -4505,8 +4780,9 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // 15. Server-Verified Message Sending
+    // 15. Server-Verified Message Sending (Persists directly to PostgreSQL messages table)
     if (req.method === 'POST' && pathname === '/api/messages/send') {
+      if (!enforceOnlineDatabase(req, res)) return;
       if (!reqAuth) {
         sendJson(req, res, 401, { ok: false, error: 'Phiên đăng nhập không hợp lệ hoặc đã bị thu hồi!' });
         return;
@@ -4595,6 +4871,9 @@ async function handleRequest(req, res) {
         db.appState.chats = db.appState.chats.map((c) =>
           c.id === chatId ? { ...c, messages: [...(c.messages || []), verifiedMsg] } : c
         );
+        if (isPgReady()) {
+          await pgInsertMessage(chatId, verifiedMsg);
+        }
         persistDb();
         broadcast('state_sync', { clientId: clientId || null, updatedAt: now });
       }
@@ -4781,6 +5060,12 @@ async function handleRequest(req, res) {
         incoming.productionMode = true;
         incoming.twoFactorEnabled = true;
         db.appState = incoming;
+        if (isPgReady()) {
+          await syncUserRecordToPg(reqAuth.accountId);
+          if (Array.isArray(incoming.stories)) {
+            await pgSyncStories(incoming.stories, incoming.deletedStoryIds || []);
+          }
+        }
         persistDb();
         broadcast('state_sync', { clientId: body.clientId || null, updatedAt: Date.now() });
       }
@@ -5100,7 +5385,11 @@ async function handleRequest(req, res) {
         }
         if (curFlags.banned) {
           db.sessions = (db.sessions || []).filter((s) => s.accountId !== targetId);
+          if (isPgReady()) await pgRevokeAccountSessions(targetId);
           broadcast('account_banned', { accountId: targetId, reason: 'Tài khoản bị khóa bởi Super Admin' });
+        }
+        if (isPgReady()) {
+          await syncUserRecordToPg(targetId);
         }
         addAudit('Super Admin', 'ADMIN_USER_VERIFIED', `Cập nhật trạng thái/quyền cho ${targetId}`);
         broadcast('state_sync', { clientId: null, updatedAt: Date.now() });
@@ -5185,6 +5474,9 @@ async function handleRequest(req, res) {
             stealthStory: false,
           };
         }
+        if (isPgReady()) {
+          await syncUserRecordToPg(newId);
+        }
         addAudit('Super Admin', 'ADMIN_CREATE_USER', `Cấp tài khoản chính thức ${cleanName} (${cleanEmail} · ${normPhone})`);
         broadcast('state_sync', { clientId: null, updatedAt: now });
         sendJson(req, res, 200, { ok: true, id: newId, email: cleanEmail, phone: normPhone, flags: db.userFlags[newId] });
@@ -5198,6 +5490,9 @@ async function handleRequest(req, res) {
           return;
         }
         purgeDeletedAccountData(targetId);
+        if (isPgReady()) {
+          await pgDeleteUser(targetId);
+        }
         addAudit('Super Admin', 'ADMIN_DELETE_USER', `Xóa vĩnh viễn tài khoản ${targetId}`);
         broadcast('session_revoked', { accountId: targetId, deleted: true });
         broadcast('state_sync', { clientId: null, updatedAt: Date.now() });
@@ -5408,10 +5703,25 @@ async function healExistingAccountMediaVideos() {
   }
 }
 
-export { handleRequest };
+export { handleRequest, bootstrapPostgresStorage };
 
 let server;
-if (process.env.VNCHAT_NO_LISTEN !== '1') {
+async function startProductionServer() {
+  if (isPgConfigured()) {
+    try {
+      await bootstrapPostgresStorage();
+      console.log('[VNCHAT PostgreSQL] Connected & schema tables verified (users, messages, stories, otp_codes, sessions, audit_logs, app_state_vault)');
+    } catch (err) {
+      console.error('[VNCHAT PostgreSQL] Startup connection failed:', err.message);
+      if (process.env.NODE_ENV === 'production' || process.env.REQUIRE_POSTGRES === '1') {
+        process.exit(1);
+      }
+    }
+  } else if (process.env.NODE_ENV === 'production' || process.env.REQUIRE_POSTGRES === '1') {
+    console.error('[VNCHAT FATAL] DATABASE_URL is required in production mode (offline auth disabled)!');
+    process.exit(1);
+  }
+
   // Continuous 15-second On-Disk Anti-Tamper Watchdog (auto-locks system & alerts both Super Admin emails if dist/ or sealed DB is tampered!)
   const diskWatchdogTimer = setInterval(() => {
     try {
@@ -5456,14 +5766,29 @@ if (process.env.VNCHAT_NO_LISTEN !== '1') {
       handleRequest
     );
     server.listen(PORT, '0.0.0.0', () => {
-      console.log(`[VNCHAT Official Production v9 TLS 1.3 Server] listening on https://0.0.0.0:${PORT}`);
+      console.log(`[VNCHAT Official Production v10 TLS 1.3 Server] listening on https://0.0.0.0:${PORT} (PostgreSQL=${isPgReady() ? 'CONNECTED' : 'LOCAL'})`);
       healExistingAccountMediaVideos().catch(() => {});
     });
   } else {
     server = http.createServer(handleRequest);
     server.listen(PORT, '0.0.0.0', () => {
-      console.log(`[VNCHAT Official Production v9 Server] listening on http://127.0.0.1:${PORT}`);
+      console.log(`[VNCHAT Official Production v10 Server] listening on http://0.0.0.0:${PORT} (PostgreSQL=${isPgReady() ? 'CONNECTED' : 'LOCAL'})`);
       healExistingAccountMediaVideos().catch(() => {});
     });
   }
+
+  const gracefulShutdown = async () => {
+    try {
+      server?.close();
+      await pgClose();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.once('SIGTERM', gracefulShutdown);
+  process.once('SIGINT', gracefulShutdown);
+}
+
+if (process.env.VNCHAT_NO_LISTEN !== '1') {
+  void startProductionServer();
 }
